@@ -31,6 +31,7 @@ import triton
 import triton.language as tl
 from torch import nn
 from transformers import PretrainedConfig
+from triton.language.extra import libdevice
 
 from sglang.kernels.ops.activation.clamped_relu2 import clamped_relu2
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
@@ -71,7 +72,11 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
+from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp4LinearMethod,
+    ModelOptFp8LinearMethod,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -112,6 +117,158 @@ from sglang.srt.runtime_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _rcp_approx(x):
+    return tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _e4m3_bits(x):
+    """cvt.rn.satfinite to E4M3, as the byte the scale tensor stores."""
+    return tl.inline_asm_elementwise(
+        """{
+        .reg .b16 pair;
+        .reg .f32 zero;
+        mov.f32 zero, 0f00000000;
+        cvt.rn.satfinite.e4m3x2.f32 pair, zero, $1;
+        cvt.u32.u16 $0, pair;
+        }""",
+        "=r,f",
+        [x],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _e2m1_code(v):
+    """Round-to-nearest-even, saturating E2M1 code of v (sign in bit 3): the
+    value grid is 0, 0.5, 1, 1.5, 2, 3, 4, 6 and ties go to the even code."""
+    a = tl.abs(v)
+    code = (
+        (a > 0.25).to(tl.int32)
+        + (a >= 0.75).to(tl.int32)
+        + (a > 1.25).to(tl.int32)
+        + (a >= 1.75).to(tl.int32)
+        + (a > 2.5).to(tl.int32)
+        + (a >= 3.5).to(tl.int32)
+        + (a > 5.0).to(tl.int32)
+    )
+    sign = (v.to(tl.int32, bitcast=True) >> 31) & 1
+    return code | (sign << 3)
+
+
+@triton.jit
+def _clamped_relu2_nvfp4_kernel(
+    x_ptr,
+    x_stride,
+    global_scale_ptr,
+    q_ptr,
+    sf_ptr,
+    rows,
+    K,
+    sf_cols,
+    inv_clamp,
+    clamp,
+    BLOCK_K: tl.constexpr,
+):
+    """clamped_relu2, then the NVFP4 quantization of the linear's input: one
+    E4M3 scale per 16 values in the 128x4-swizzled layout, scale and E2M1
+    roundings as in FlashInfer's fast-math quantizer. The last row's programs
+    also zero the scales of the 128-row tile's padding rows."""
+    row = tl.program_id(0)
+    NB: tl.constexpr = BLOCK_K // 16
+    block = tl.program_id(1) * NB + tl.arange(0, NB)
+    cols = block[:, None] * 16 + tl.arange(0, 16)[None, :]
+    x = tl.load(
+        x_ptr + row.to(tl.int64) * x_stride + cols, mask=cols < K, other=0.0
+    ).to(tl.float32)
+    soft = (libdevice.tanh(x * inv_clamp) * clamp).to(tl.bfloat16).to(tl.float32)
+    soft = tl.maximum(soft, 0.0)
+    y = (soft * soft).to(tl.bfloat16).to(tl.float32)
+
+    global_scale = tl.load(global_scale_ptr)
+    amax = tl.max(tl.abs(y), axis=1)
+    scaled_amax = amax * _rcp_approx(tl.full([NB], 6.0, tl.float32))
+    sf_bits = _e4m3_bits(global_scale * scaled_amax) & 0xFF
+    sf = sf_bits.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    out_scale = tl.where(
+        sf == 0.0,
+        0.0,
+        _rcp_approx(sf * _rcp_approx(global_scale + tl.zeros([NB], tl.float32))),
+    )
+    codes = _e2m1_code(y * out_scale[:, None])
+    lo, hi = tl.split(tl.reshape(codes, (NB, 8, 2)))
+    packed = (lo | (hi << 4)).to(tl.uint8)
+    byte_cols = block[:, None] * 8 + tl.arange(0, 8)[None, :]
+    tl.store(
+        q_ptr + row.to(tl.int64) * (K // 2) + byte_cols,
+        packed,
+        mask=byte_cols < K // 2,
+    )
+    tl.store(
+        sf_ptr + _swizzled_sf_offset(row, block, sf_cols),
+        sf_bits.to(tl.uint8),
+        mask=block < sf_cols,
+    )
+    if row == rows - 1:
+        pad = row + 1 + tl.arange(0, 128)
+        tl.store(
+            sf_ptr + _swizzled_sf_offset(pad[:, None], block[None, :], sf_cols),
+            tl.zeros([128, NB], tl.uint8),
+            mask=(pad[:, None] // 128 == row // 128) & (block[None, :] < sf_cols),
+        )
+
+
+@triton.jit
+def _swizzled_sf_offset(row, block, sf_cols):
+    """Offset of scale (row, block) in the 128x4-swizzled scale layout."""
+    return (
+        (row // 128) * (128 * sf_cols)
+        + (block // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + block % 4
+    )
+
+
+def clamped_relu2_nvfp4(
+    x: torch.Tensor, clamp_value: float, global_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """clamped_relu2(x) as the (E2M1 [M, K/2], swizzled E4M3 scales) pair an
+    NVFP4 linear takes in place of its input quantization; K % 64 == 0."""
+    rows, K = x.shape
+    padded_rows = triton.cdiv(rows, 128) * 128
+    sf_cols = K // 16
+    q = torch.empty(rows, K // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(padded_rows, sf_cols, dtype=torch.uint8, device=x.device)
+    if rows:
+        block_k = 256
+        inv_clamp = (torch.tensor(1.0) / torch.tensor(clamp_value)).item()
+        _clamped_relu2_nvfp4_kernel[(rows, triton.cdiv(K, block_k))](
+            x,
+            x.stride(0),
+            global_scale,
+            q,
+            sf,
+            rows,
+            K,
+            sf_cols,
+            inv_clamp,
+            clamp_value,
+            BLOCK_K=block_k,
+        )
+    return q, sf
 
 
 # ---------------------------------------------------------------------------
@@ -273,11 +430,31 @@ class NemotronShortcutMLP(nn.Module):
             ),
             prefix=add_prefix("down_proj", prefix),
         )
+        # down_proj then takes the activation already NVFP4-quantized.
+        self.fuse_input_quant = _takes_fused_nvfp4_input(self.down_proj)
+        self.down_proj._accepts_prequantized_fp4 = self.fuse_input_quant
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
+        if self.fuse_input_quant:
+            x = clamped_relu2_nvfp4(x, self.clamp_value, self.down_proj.input_scale_inv)
+        else:
+            x = clamped_relu2(x, self.clamp_value)
+        x, _ = self.down_proj(x)
         return x
+
+
+def _takes_fused_nvfp4_input(linear: nn.Module) -> bool:
+    """Whether the linear quantizes its input as clamped_relu2_nvfp4 does
+    (NVFP4 W4A4 off Marlin, no AWQ input scale, K a multiple of 64)."""
+    method = linear.quant_method
+    return (
+        isinstance(method, ModelOptFp4LinearMethod)
+        and method.quant_mode == "w4a4"
+        and not method.quant_config.is_awq
+        and not get_fp4_gemm_runner_backend().is_marlin()
+        and linear.input_size_per_partition % 64 == 0
+    )
 
 
 class _Conv1dWeight(nn.Module):
