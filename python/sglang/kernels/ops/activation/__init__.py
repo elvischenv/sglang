@@ -176,6 +176,9 @@ del _op
 
 register_op("activation.multimax", KernelBackend.TRITON, spec.CUDA_ONLY)
 
+# Nemotron Shortcut's soft-clamped squared ReLU; falls back to torch off CUDA BF16.
+register_op("activation.clamped_relu2", KernelBackend.TRITON, module="clamped_relu2")
+
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 register_op(
