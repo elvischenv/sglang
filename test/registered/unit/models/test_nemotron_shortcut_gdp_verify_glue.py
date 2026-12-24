@@ -108,6 +108,7 @@ class TestVerifyGlue(CustomTestCase):
         scratch = torch.zeros(pool + 1, T, H, V, K, device=DEV)
         scratch_ref = scratch.clone()
         args = (q, k, v, a, b)
+        read_rows, write_rows = self.glue.verify_rows(slots, rows, T)
         out = gdp_backend.gdp_verify_flashinfer(
             layer=layer,
             query=q,
@@ -119,6 +120,8 @@ class TestVerifyGlue(CustomTestCase):
             cache_indices=slots,
             scratch=scratch,
             scratch_rows=rows,
+            read_rows=read_rows,
+            write_rows=write_rows,
             num_draft_tokens=T,
         )
         want = _unfused_verify(layer, *args, ssm.clone(), slots, scratch_ref, rows, T)

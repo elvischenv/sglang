@@ -148,6 +148,12 @@ class TestGDPKernels(CustomTestCase):
             self.assertLess(_rel(pool[slot], ref_state), TOL)
         self.assertEqual(out[rows].abs().max().item(), 0.0)
 
+    def _verify_rows(self, scratch_rows, steps):
+        from sglang.srt.layers.attention.linear.gdp_verify_glue import verify_rows
+
+        read_rows, write_rows = verify_rows(self.slots, scratch_rows, steps)
+        return dict(read_rows=read_rows, write_rows=write_rows)
+
     def test_verify_writes_every_draft_state_to_scratch_only(self):
         rows, steps = self.slots.numel(), 3
         q, k, v, a, b = _inputs(rows * steps)
@@ -166,6 +172,7 @@ class TestGDPKernels(CustomTestCase):
             scratch=scratch,
             scratch_rows=scratch_rows,
             num_draft_tokens=steps,
+            **self._verify_rows(scratch_rows, steps),
         )
         alpha, beta = self._gates(a, b)
         beta = beta.view(rows * steps, N, H)

@@ -235,11 +235,14 @@ def gdp_verify_flashinfer(
     cache_indices: torch.Tensor,
     scratch: torch.Tensor,
     scratch_rows: torch.Tensor,
+    read_rows: torch.Tensor,
+    write_rows: torch.Tensor,
     num_draft_tokens: int,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
-    left for the post-verify commit of the accepted step."""
+    left for the post-verify commit of the accepted step. ``read_rows`` and
+    ``write_rows`` are :func:`verify_rows` of the slots and scratch rows."""
     from flashinfer import cake_gated_delta_product_mtp
 
     num_tokens, n, num_heads, head_k_dim = key.shape
@@ -247,7 +250,6 @@ def gdp_verify_flashinfer(
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
     slots = cache_indices[:batch]
-    read_rows, write_rows = verify_rows(slots, scratch_rows[:batch], num_draft_tokens)
     # Seed step 0 with the live state: the kernel reads a row's state before it
     # writes that row's token-0 state over it.
     seed_state(ssm_states, flat, slots, scratch_rows[:batch], num_draft_tokens)
@@ -397,6 +399,11 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         )
         self.track_plan: Optional[GDPTrackPlan] = None
+        # Verify state rows are the same for every GDP layer of a forward: the
+        # first layer builds them inside the forward (so a captured graph holds
+        # the launch) and the later layers read them.
+        self._first_state_layer_id = min(self.state_layer_indices, default=None)
+        self._verify_rows: Optional[tuple[torch.Tensor, ...]] = None
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -558,12 +565,13 @@ class GDPAttnBackend(MambaAttnBackendBase):
         cache_indices = metadata.mamba_cache_indices
         num_draft_tokens = forward_batch.spec_info.draft_token_num
         batch = mixed_qkv.shape[0] // num_draft_tokens
-        scratch_rows = select_verify_intermediate_state_indices(
-            self.verify_intermediate_state_indices,
-            forward_batch.req_pool_indices,
-            lambda: cache_indices[:batch] >= 0,
-            self.req_to_token_pool.size,
-        )
+        if layer.layer_id == self._first_state_layer_id:
+            self._verify_rows = self._build_verify_rows(
+                forward_batch=forward_batch,
+                slots=cache_indices[:batch],
+                num_draft_tokens=num_draft_tokens,
+            )
+        scratch_rows, read_rows, write_rows = self._verify_rows
         n, heads = self.num_householder, layer.num_v_heads
         value = mixed_qkv.new_empty(
             batch, num_draft_tokens, n * heads * layer.head_v_dim
@@ -579,7 +587,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             layer.activation,
             conv_state_indices=cache_indices[:batch],
             intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=scratch_rows[:batch],
+            intermediate_state_indices=scratch_rows,
             split_out=(value, key, query),
         )
         value = value.view(-1, n, heads, layer.head_v_dim)
@@ -596,8 +604,26 @@ class GDPAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             scratch=layer_cache.intermediate_ssm,
             scratch_rows=scratch_rows,
+            read_rows=read_rows,
+            write_rows=write_rows,
             num_draft_tokens=num_draft_tokens,
         )
+
+    def _build_verify_rows(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        slots: torch.Tensor,
+        num_draft_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Each request's scratch row, initial-state row and per-token write rows."""
+        scratch_rows = select_verify_intermediate_state_indices(
+            self.verify_intermediate_state_indices,
+            forward_batch.req_pool_indices,
+            lambda: slots >= 0,
+            self.req_to_token_pool.size,
+        )[: slots.shape[0]]
+        return (scratch_rows, *verify_rows(slots, scratch_rows, num_draft_tokens))
 
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
