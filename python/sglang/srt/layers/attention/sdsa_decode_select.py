@@ -52,6 +52,8 @@ NUM_CLUSTERS = 4
 MAX_ROWS_PER_REQUEST = 8
 # Measured on GB300 (select-only, CUDA-graph timed); re-tune when the kernels change.
 # The generic path wins below 8 rows, and from 128 rows with a table <= 8192 wide.
+# The row floor applies to BF16 keys only; NVFP4 keys are faster fused end to end
+# from one row (measured with MTP verify).
 FUSED_MIN_ROWS = 8
 SHORT_WIDTH_MAX = 8192
 SHORT_WIDTH_MIN_ROWS = 128
@@ -115,7 +117,7 @@ class SdsaDecodeSelect:
             and (bf16 and index_q.shape[-1] == 128 or nvfp4 and index_q.shape[-1] == 64)
         ):
             return False
-        if num_rows < FUSED_MIN_ROWS:
+        if bf16 and num_rows < FUSED_MIN_ROWS:
             return False
         return not (
             self.row_width <= SHORT_WIDTH_MAX and num_rows >= SHORT_WIDTH_MIN_ROWS

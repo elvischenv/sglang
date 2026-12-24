@@ -636,7 +636,9 @@ class TestDecodeSelectPrep(CustomTestCase):
         # NVFP4 keys are uint8 with the packed dim 64.
         self.assertTrue(applicable(wide, 64, 1, dtype=torch.uint8, dim=64))
         self.assertFalse(applicable(wide, 64, 1, dtype=torch.uint8))
-        self.assertFalse(applicable(wide, 7, 1, dtype=torch.uint8, dim=64))
+        self.assertTrue(
+            applicable(wide, 1, 6, dtype=torch.uint8, dim=64)
+        )  # no row floor
         # Short table: fused below 128 rows, default from 128.
         self.assertTrue(applicable(8192, 127, 1))
         self.assertFalse(applicable(8192, 128, 1))
@@ -647,13 +649,13 @@ class TestDecodeSelectPrep(CustomTestCase):
         self.assertTrue(applicable(1024, 8, 1))
         self.assertFalse(applicable(1024, 7, 1))
 
-    def test_nvfp4_index_keys_follow_the_same_rule(self):
+    def test_nvfp4_index_keys_have_no_row_floor(self):
         r2t = torch.zeros(8, 4096, dtype=torch.int32)
         sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
         q = torch.zeros(8, INDEX_DIM // 2, dtype=torch.uint8)
         keys = torch.zeros(4, PAGE, INDEX_DIM // 2, dtype=torch.uint8)
         self.assertTrue(sel.applicable(q, keys, 8, 8))
-        self.assertFalse(sel.applicable(q[:7], keys, 7, 7))  # fewer than 8 rows
+        self.assertTrue(sel.applicable(q[:1], keys, 1, 1))  # one row: still fused
         self.assertFalse(sel.applicable(q.view(8, 2, 32)[:, 0], keys, 8, 8))
 
 
