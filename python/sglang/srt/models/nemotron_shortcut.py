@@ -273,6 +273,102 @@ def clamped_relu2_nvfp4(
     return q, sf
 
 
+@triton.jit
+def _gated_rmsnorm_nvfp4_kernel(
+    x_ptr,
+    z_ptr,
+    weight_ptr,
+    global_scale_ptr,
+    q_ptr,
+    sf_ptr,
+    x_stride,
+    z_stride,
+    rows,
+    K,
+    sf_cols,
+    eps,
+    GROUP: tl.constexpr,
+):
+    """rmsnorm(x * silu(z)) * weight per GROUP-wide group with the gated layer
+    norm kernel's FP32 math and BF16 rounding, then the NVFP4 quantization of
+    _clamped_relu2_nvfp4_kernel. One program per (row, group), the gated layer
+    norm's decode tile, so its sum of squares reduces in the same order."""
+    row = tl.program_id(0)
+    group = tl.program_id(1)
+    NB: tl.constexpr = GROUP // 16
+    cols = group * GROUP + tl.arange(0, GROUP)[None, :]
+    x = tl.load(x_ptr + row.to(tl.int64) * x_stride + cols).to(tl.float32)
+    z = tl.load(z_ptr + row.to(tl.int64) * z_stride + cols).to(tl.float32)
+    x *= z * tl.sigmoid(z)
+    var = tl.sum(x * x, axis=1) / GROUP
+    rstd = tl.rsqrt(var + eps)
+    weight = tl.load(weight_ptr + cols).to(tl.float32)
+    y = (x * rstd[:, None] * weight).to(tl.bfloat16).to(tl.float32)
+    y = tl.reshape(y, (NB, 16))
+
+    block = group * NB + tl.arange(0, NB)
+    global_scale = tl.load(global_scale_ptr)
+    amax = tl.max(tl.abs(y), axis=1)
+    scaled_amax = amax * _rcp_approx(tl.full([NB], 6.0, tl.float32))
+    sf_bits = _e4m3_bits(global_scale * scaled_amax) & 0xFF
+    sf = sf_bits.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    out_scale = tl.where(
+        sf == 0.0,
+        0.0,
+        _rcp_approx(sf * _rcp_approx(global_scale + tl.zeros([NB], tl.float32))),
+    )
+    codes = _e2m1_code(y * out_scale[:, None])
+    lo, hi = tl.split(tl.reshape(codes, (NB, 8, 2)))
+    packed = (lo | (hi << 4)).to(tl.uint8)
+    byte_cols = block[:, None] * 8 + tl.arange(0, 8)[None, :]
+    tl.store(q_ptr + row.to(tl.int64) * (K // 2) + byte_cols, packed)
+    tl.store(sf_ptr + _swizzled_sf_offset(row, block, sf_cols), sf_bits.to(tl.uint8))
+    if row == rows - 1:
+        pad = row + 1 + tl.arange(0, 128)
+        tl.store(
+            sf_ptr + _swizzled_sf_offset(pad[:, None], block[None, :], sf_cols),
+            tl.zeros([128, NB], tl.uint8),
+            mask=pad[:, None] // 128 == row // 128,
+        )
+
+
+def gated_rmsnorm_nvfp4(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    *,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    global_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The GDP output norm, rmsnorm(x * silu(z)) * weight per group, as the
+    (E2M1 [M, K/2], swizzled E4M3 scales) pair out_proj takes in place of its
+    input quantization; group_size a power of two and a multiple of 16."""
+    rows, K = x.shape
+    padded_rows = triton.cdiv(rows, 128) * 128
+    sf_cols = K // 16
+    q = torch.empty(rows, K // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(padded_rows, sf_cols, dtype=torch.uint8, device=x.device)
+    if rows:
+        _gated_rmsnorm_nvfp4_kernel[(rows, K // group_size)](
+            x,
+            z,
+            weight,
+            global_scale,
+            q,
+            sf,
+            x.stride(0),
+            z.stride(0),
+            rows,
+            K,
+            sf_cols,
+            eps,
+            GROUP=group_size,
+            num_warps=1,
+        )
+    return q, sf
+
+
 # ---------------------------------------------------------------------------
 # Wide (multi-stream) residual
 # ---------------------------------------------------------------------------
@@ -523,6 +619,9 @@ class NemotronShortcutGDPMixer(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("out_proj", prefix),
         )
+        # out_proj then takes the normed output already NVFP4-quantized.
+        self.fuse_out_quant = _takes_fused_nvfp4_input(self.out_proj)
+        self.out_proj._accepts_prequantized_fp4 = self.fuse_out_quant
         self.attn = RadixLinearAttention(
             layer_id=layer_id,
             num_q_heads=self.num_heads,
@@ -551,7 +650,17 @@ class NemotronShortcutGDPMixer(nn.Module):
             mixed_vkq, z = mixed_vkq.contiguous(), z.contiguous()
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z)
+        if self.fuse_out_quant:
+            core = gated_rmsnorm_nvfp4(
+                core,
+                z,
+                weight=self.norm.weight,
+                eps=self.norm.eps,
+                group_size=self.norm.group_size,
+                global_scale=self.out_proj.input_scale_inv,
+            )
+        else:
+            core = self.norm(core, z)
         out, _ = self.out_proj(core)
         return out
 
