@@ -69,11 +69,17 @@ class TestVerifyGlue(CustomTestCase):
         ssm = torch.randn(8, 2, 16, 128, dtype=torch.float32, device=DEV)
         flat0 = torch.randn(4 * T, 2, 16, 128, dtype=torch.float32, device=DEV)
         flat = flat0.clone()
-        self.glue.seed_state(ssm, flat, slots, rows, T)
+        out0 = torch.randn(4 * T, 8, 64, dtype=torch.bfloat16, device=DEV)
+        out = out0.clone()
+        self.glue.seed_state(ssm, flat, slots, rows, T, out)
         want = flat0.clone()
         for b in (0, 1, 3):
             want[int(rows[b]) * T] = ssm[int(slots[b])]
         self.assertTrue(torch.equal(flat, want))
+        # Only the padded request's output rows are zeroed; the recurrence writes the rest.
+        want_out = out0.clone()
+        want_out[2 * T : 3 * T] = 0
+        self.assertTrue(torch.equal(out, want_out))
 
     def test_gates_prep_matches_clamp_and_copy(self):
         M, H, n = 12, 8, 3
@@ -125,11 +131,9 @@ class TestVerifyGlue(CustomTestCase):
             num_draft_tokens=T,
         )
         want = _unfused_verify(layer, *args, ssm.clone(), slots, scratch_ref, rows, T)
-        real = [0, 1, 3]  # the padded request (slot -1) is discarded
-        for i in real:
-            self.assertTrue(
-                torch.equal(out[i * T : (i + 1) * T], want[i * T : (i + 1) * T])
-            )
+        # The padded request (slot -1) reads zeros on both paths.
+        self.assertTrue(torch.equal(out, want))
+        for i in (0, 1, 3):
             self.assertTrue(torch.equal(scratch[rows[i]], scratch_ref[rows[i]]))
 
 

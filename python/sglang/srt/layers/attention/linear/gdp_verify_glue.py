@@ -29,10 +29,32 @@ def verify_rows(slots: torch.Tensor, scratch_rows: torch.Tensor, num_draft_token
 
 
 @triton.jit
-def _seed_kernel(SSM, FLAT, SLOTS, SROWS, s_ssm, s_flat, T, ELEMS, BLOCK: tl.constexpr):
+def _seed_kernel(
+    SSM,
+    FLAT,
+    OUT,
+    SLOTS,
+    SROWS,
+    s_ssm,
+    s_flat,
+    T,
+    ELEMS,
+    OUT_ELEMS,
+    BLOCK: tl.constexpr,
+):
     b = tl.program_id(0)
     slot = tl.load(SLOTS + b)
     if slot < 0:
+        # The recurrence skips a padded request and leaves its output rows as given.
+        if tl.program_id(1) == 0:
+            zeros = tl.zeros([BLOCK], dtype=OUT.dtype.element_ty)
+            for start in range(0, OUT_ELEMS, BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                tl.store(
+                    OUT + b.to(tl.int64) * OUT_ELEMS + offs,
+                    zeros,
+                    mask=offs < OUT_ELEMS,
+                )
         return
     row = tl.load(SROWS + b).to(tl.int64) * T
     offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -47,19 +69,24 @@ def seed_state(
     slots: torch.Tensor,
     scratch_rows: torch.Tensor,
     num_draft_tokens: int,
+    out: torch.Tensor,
 ):
-    """flat[scratch_rows[b] * T] = ssm[slots[b]] for every non-padded request."""
+    """flat[scratch_rows[b] * T] = ssm[slots[b]] for every non-padded request,
+    and zeroes the ``T`` rows of ``out`` ([B * T, ...], dense) of each padded one."""
     elems = ssm[0].numel()
-    assert ssm[0].is_contiguous() and flat[0].is_contiguous()
-    _seed_kernel[(slots.shape[0], triton.cdiv(elems, 4096))](
+    assert ssm[0].is_contiguous() and flat[0].is_contiguous() and out.is_contiguous()
+    batch = slots.shape[0]
+    _seed_kernel[(batch, triton.cdiv(elems, 4096))](
         ssm,
         flat,
+        out,
         slots,
         scratch_rows,
         ssm.stride(0),
         flat.stride(0),
         num_draft_tokens,
         elems,
+        out.numel() // batch if batch else 0,
         BLOCK=4096,
         num_warps=4,
     )

@@ -250,10 +250,12 @@ def gdp_verify_flashinfer(
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
     slots = cache_indices[:batch]
+    out = query.new_empty(batch, num_draft_tokens, num_heads, head_v_dim)
     # Seed step 0 with the live state: the kernel reads a row's state before it
-    # writes that row's token-0 state over it.
-    seed_state(ssm_states, flat, slots, scratch_rows[:batch], num_draft_tokens)
-    out, _ = cake_gated_delta_product_mtp(
+    # writes that row's token-0 state over it. The same launch zeroes the output
+    # rows of padded requests, so FlashInfer needs no zeroed output of its own.
+    seed_state(ssm_states, flat, slots, scratch_rows[:batch], num_draft_tokens, out)
+    cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
         v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
@@ -263,6 +265,7 @@ def gdp_verify_flashinfer(
         a=a.view(batch, num_draft_tokens, num_heads),
         dt_bias=layer.dt_bias,
         b=b.view(batch, num_draft_tokens, n, num_heads),
+        output=out,
         ssm_state_indices=write_rows,
         disable_state_update=False,
         use_qk_l2norm=True,
