@@ -741,7 +741,6 @@ class NemotronShortcutAttention(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
-        use_sdsa: bool = True,
     ):
         super().__init__()
         tp_size = get_parallel().attn_tp_size
@@ -772,12 +771,8 @@ class NemotronShortcutAttention(nn.Module):
         )
         # SDSA: the indexer's one-head query/key pick each query's top-k keys
         # (layers/attention/sdsa_backend.py).
-        self.indexer = (
-            NemotronShortcutIndexer(
-                config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
-            )
-            if use_sdsa
-            else None
+        self.indexer = NemotronShortcutIndexer(
+            config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
         )
         self.attn = RadixAttention(
             self.num_heads,
@@ -791,8 +786,6 @@ class NemotronShortcutAttention(nn.Module):
     def fp8_input_linears(self) -> tuple[nn.Module, ...]:
         """The linears that read the attention input, in the order forward takes
         pre-quantized inputs; empty unless each takes static-scale FP8 input."""
-        if self.indexer is None:
-            return ()
         linears = (self.qkv_proj, self.indexer.q_proj, self.indexer.k_proj)
         if all(_takes_static_fp8_input(linear) for linear in linears):
             return linears
@@ -811,14 +804,11 @@ class NemotronShortcutAttention(nn.Module):
             qkv_input = index_q_input = index_k_input = hidden_states
         qkv, _ = self.qkv_proj(qkv_input)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        if self.indexer is None:
-            out = self.attn(q, k, v, forward_batch)
-        else:
-            index_q, _ = self.indexer.q_proj(index_q_input)
-            index_k, _ = self.indexer.k_proj(index_k_input)
-            out = self.attn(
-                q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
-            )
+        index_q, _ = self.indexer.q_proj(index_q_input)
+        index_k, _ = self.indexer.k_proj(index_k_input)
+        out = self.attn(
+            q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
+        )
         out, _ = self.o_proj(out)
         return out
 
@@ -1372,17 +1362,13 @@ class ShortcutMoELayer(nn.Module):
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
     """Attention then latent MoE on a plain residual: the MTP block. Routed and
-    shared experts both read the post-attention state; the attention is dense."""
+    shared experts both read the post-attention state."""
 
     def __init__(self, config, layer_id, quant_config, prefix):
         super().__init__()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = NemotronShortcutAttention(
-            config,
-            layer_id,
-            quant_config,
-            prefix=add_prefix("self_attn", prefix),
-            use_sdsa=False,
+            config, layer_id, quant_config, prefix=add_prefix("self_attn", prefix)
         )
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.moe = NemotronShortcutMoE(

@@ -366,16 +366,27 @@ class DraftBackendFactory:
             ),
         )
 
-    def _create_trtllm_mha_decode_backend(self):
-        from sglang.srt.layers.attention.trtllm_mha_backend import (
-            TRTLLMHAAttnMultiStepDraftBackend,
+    def _draft_has_sdsa(self) -> bool:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+        return (
+            sdsa_index_head_dim(self.draft_model_runner.model_config.hf_config)
+            is not None
         )
+
+    def _create_trtllm_mha_decode_backend(self):
+        if self._draft_has_sdsa():
+            from sglang.srt.layers.attention.sdsa_backend import (
+                SdsaMultiStepDraftBackend as backend_cls,
+            )
+        else:
+            from sglang.srt.layers.attention.trtllm_mha_backend import (
+                TRTLLMHAAttnMultiStepDraftBackend as backend_cls,
+            )
 
         return (
             "trtllm_mha",
-            TRTLLMHAAttnMultiStepDraftBackend(
-                self.draft_model_runner, self.topk, self.speculative_num_steps
-            ),
+            backend_cls(self.draft_model_runner, self.topk, self.speculative_num_steps),
         )
 
     def _create_trtllm_mla_decode_backend(self, backend: str = "trtllm-gen"):
@@ -549,11 +560,18 @@ class DraftBackendFactory:
         return self._create_fa_prefill_backend(fa_impl_ver=4)
 
     def _create_trtllm_mha_prefill_backend(self):
-        from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+        if self._draft_has_sdsa():
+            from sglang.srt.layers.attention.sdsa_backend import (
+                SdsaAttnBackend as backend_cls,
+            )
+        else:
+            from sglang.srt.layers.attention.trtllm_mha_backend import (
+                TRTLLMHAAttnBackend as backend_cls,
+            )
 
         return (
             "trtllm_mha",
-            TRTLLMHAAttnBackend(self.draft_model_runner, skip_prefill=False),
+            backend_cls(self.draft_model_runner, skip_prefill=False),
         )
 
     def _create_trtllm_mla_prefill_backend(self):

@@ -2670,6 +2670,8 @@ class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):
     # Set in __init__ when the step backends can share one page table and length plan.
     _share_draft_metadata: bool = False
     _shared_draft_metadata: Optional[tuple] = None
+    # The backend of each step; subclasses serve their steps with a subclass of it.
+    step_backend_class: type = TRTLLMHAAttnBackend
 
     def __init__(
         self, model_runner: ModelRunner, topk: int, speculative_num_steps: int
@@ -2678,7 +2680,7 @@ class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):
         for i in range(self.speculative_num_steps - 1):
             # As the parent's step backends: a window model's step plans its
             # window rail on a wrapper of its own.
-            self.attn_backends[i] = TRTLLMHAAttnBackend(
+            self.attn_backends[i] = self.step_backend_class(
                 model_runner,
                 skip_prefill=True,
                 kv_indptr_buf=self.kv_indptr[i],

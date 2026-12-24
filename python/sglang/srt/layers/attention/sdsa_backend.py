@@ -55,6 +55,7 @@ import torch
 
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
+    TRTLLMHAAttnMultiStepDraftBackend,
     _trtllm_native_nvfp4_kv_buffer,
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -115,8 +116,8 @@ class SdsaRows(msgspec.Struct, frozen=True):
 
 
 def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
-    """Full-attention backend for a Nemotron Shortcut hybrid: SDSA for the target
-    model, the configured one for the dense MTP draft."""
+    """Full-attention backend for a Nemotron Shortcut hybrid: SDSA. The MTP
+    draft's backends come from DraftBackendFactory."""
     from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
 
     if sdsa_index_head_dim(runner.model_config.hf_config) is None:
@@ -140,8 +141,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
     # (key, tables) of the current forward, see SdsaDecodeSelect.get_prep.
     decode_select_prep: Optional[tuple] = None
 
-    def __init__(self, model_runner: ModelRunner):
-        super().__init__(model_runner)
+    def __init__(self, model_runner: ModelRunner, **trtllm_kwargs):
+        super().__init__(model_runner, **trtllm_kwargs)
         model_config = model_runner.model_config
         self.kv_is_nvfp4 = self.is_nvfp4_kvcache and not self.is_xqa_impl
         if (
@@ -311,25 +312,31 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
     @staticmethod
     def _verify_rows(forward_batch: ForwardBatch, num_rows: int) -> SdsaRows:
-        # Chain drafts: each request's draft_token_num rows are contiguous; the
-        # integer division keeps this free of host syncs for CUDA graphs.
-        draft_tokens = forward_batch.spec_info.draft_token_num
+        # Chain drafts: each request's verify or draft-extend rows are
+        # contiguous; the integer division keeps this free of host syncs for
+        # CUDA graphs.
+        spec_info = forward_batch.spec_info
+        rows_per_request = (
+            spec_info.draft_token_num
+            if forward_batch.forward_mode.is_target_verify()
+            else spec_info.num_tokens_per_req
+        )
         rows = torch.arange(
             num_rows, dtype=torch.int32, device=forward_batch.positions.device
         )
         return SdsaRows(
-            requests=rows // draft_tokens,
+            requests=rows // rows_per_request,
             context_lens=(forward_batch.positions[:num_rows] + 1).to(torch.int32),
         )
 
-    @staticmethod
-    def _decode_rows(forward_batch: ForwardBatch) -> SdsaRows:
-        seq_lens = forward_batch.seq_lens
+    def _decode_rows(self, forward_batch: ForwardBatch) -> SdsaRows:
+        # A draft decode step attends past seq_lens to the chain's earlier drafts.
+        context_lens = self.forward_metadata.cache_seqlens_int32
         return SdsaRows(
             requests=torch.arange(
-                seq_lens.shape[0], dtype=torch.int32, device=seq_lens.device
+                context_lens.shape[0], dtype=torch.int32, device=context_lens.device
             ),
-            context_lens=seq_lens.to(torch.int32),
+            context_lens=context_lens,
         )
 
     # ------------------------------------------------------------------
@@ -367,9 +374,10 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         sdsa_index_k: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        if forward_batch.forward_mode.is_target_verify():
-            # Always sparse: verify runs under a captured graph, and the sparse
-            # path is exact for short contexts too.
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify() or mode.is_draft_extend_v2():
+            # Always sparse: verify and draft extend run under captured graphs,
+            # and the sparse path is exact for short contexts too.
             if save_kv_cache:
                 self._store(layer, forward_batch, k, v, sdsa_index_k)
             return self._sparse_attention(
@@ -802,6 +810,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 sparse_top_k=topk,
             )
         return out
+
+
+class SdsaMultiStepDraftBackend(TRTLLMHAAttnMultiStepDraftBackend):
+    """The MTP draft's decode steps, each attending to its own top-k keys."""
+
+    step_backend_class = SdsaAttnBackend
 
 
 class _SelectLayout(msgspec.Struct, frozen=True):

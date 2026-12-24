@@ -160,10 +160,8 @@ class NemotronShortcutLayout:
 
 def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     """Index-key width when SDSA serves this model's attention, else None. The
-    MTP draft's attention is dense, so its KV pool has no index cache."""
+    MTP draft's attention is SDSA too, over an index cache of its own."""
     if not isinstance(hf_config, PretrainedConfig):
-        return None
-    if (hf_config.architectures or [None])[0] == MTP_ARCH:
         return None
     text_config = hf_config.get_text_config()
     if is_nemotron_shortcut_text_config(text_config):

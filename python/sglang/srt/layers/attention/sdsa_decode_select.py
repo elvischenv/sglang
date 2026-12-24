@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
+from sglang.srt.runtime_context import get_buffer
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -80,11 +81,16 @@ class SdsaDecodeSelect:
 
     def _overflow_buf(self):
         if self._overflow is None:
-            self._overflow = torch.empty(
-                TOPK_CHUNK_ROWS,
-                4 * self.score_width,
-                dtype=torch.int32,
-                device=self.device,
+            # Scratch of one Top-K launch at a time: the target's and the MTP
+            # draft's backends select on one stream and share it.
+            self._overflow = get_buffer(
+                f"sdsa_topk_overflow_{self.score_width}",
+                lambda: torch.empty(
+                    TOPK_CHUNK_ROWS,
+                    4 * self.score_width,
+                    dtype=torch.int32,
+                    device=self.device,
+                ),
             )
         return self._overflow
 

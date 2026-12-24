@@ -17,8 +17,7 @@ the previous step's final-normed hidden state and the next token's embedding
 are RMS-normed, concatenated and projected, run through one attention then
 latent-MoE block on a plain residual, then final-normed. That
 output both feeds the target's lm_head and is the next step's hidden state.
-The draft's attention is dense (the checkpoint's MTP indexer is not served),
-which only lowers acceptance beyond index_topk tokens.
+The draft attends like the target, by SDSA over its own index-key cache.
 """
 
 from __future__ import annotations
@@ -103,6 +102,9 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
     ):
         super().__init__()
         text_config = config.get_text_config()
+        # The draft's config is a copy of the target's, which may already carry the
+        # target's resolved index-key format; the draft's indexer resolves its own.
+        text_config.sdsa_indexer_dtype = "auto"
         self.config = config
         self.text_config = text_config
         self.quant_config = quant_config
@@ -174,12 +176,9 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
         }
         loaded: set[str] = set()
         for name, loaded_weight in weights:
-            # The draft attention is dense: the MTP indexer is not served. NVFP4
-            # KV-cache global scales: an FP8 KV cache runs at scale 1.
-            if (
-                not name.startswith(_MTP_PREFIX)
-                or ".indexer." in name
-                or name.endswith((".k_scale", ".v_scale"))
+            # NVFP4 KV-cache global scales: an FP8 KV cache runs at scale 1.
+            if not name.startswith(_MTP_PREFIX) or name.endswith(
+                (".k_scale", ".v_scale")
             ):
                 continue
             load_nemotron_shortcut_weight(

@@ -798,7 +798,40 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         dcp_size: int,
     ) -> int:
         """Per-token bytes of a non-DSA EAGLE/MTP draft pool. The draft may store
-        its own KV dtype, and its dense attention has no SDSA index cache."""
+        its own KV dtype, and an SDSA draft its own index cache."""
+        return self._non_dsa_draft_attention_size(
+            kvc=kvc,
+            num_layers=num_layers,
+            draft_num_layers=draft_num_layers,
+            dcp_size=dcp_size,
+        ) + self._draft_sdsa_cell_size(
+            hf_config=kvc.model_config.hf_config, draft_num_layers=draft_num_layers
+        )
+
+    @staticmethod
+    def _draft_sdsa_cell_size(*, hf_config, draft_num_layers: int) -> int:
+        """The SDSA draft's index keys, at BF16: the draft resolves its own index
+        format when it is built, and BF16 bounds every format."""
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+        index_head_dim = sdsa_index_head_dim(hf_config)
+        if index_head_dim is None:
+            return 0
+        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+            index_head_dim=index_head_dim,
+            index_dtype="bf16",
+            num_layers=draft_num_layers,
+        )
+
+    def _non_dsa_draft_attention_size(
+        self,
+        *,
+        kvc: KVCacheConfigurator,
+        num_layers: int,
+        draft_num_layers: int,
+        dcp_size: int,
+    ) -> int:
         model_config = kvc.model_config
         draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
         if draft_kv_cache_dtype != kvc.kv_cache_dtype:

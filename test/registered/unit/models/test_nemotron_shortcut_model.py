@@ -189,10 +189,10 @@ class TestSdsaGating(CustomTestCase):
         # The KV-pool builder asks for every hybrid model, some with fake configs.
         self.assertIsNone(sdsa_index_head_dim(SimpleNamespace()))
 
-    def test_mtp_draft_has_no_index_cache(self):
-        # The draft's attention is dense; its KV pool and memory budget must agree.
+    def test_mtp_draft_has_an_index_cache(self):
+        # The draft attends by SDSA too; its KV pool and memory budget must agree.
         draft = _config(arch="NemotronShortcutForCausalLMMTP")
-        self.assertIsNone(sdsa_index_head_dim(draft))
+        self.assertEqual(sdsa_index_head_dim(draft), 128)
         self.assertIsInstance(get_linear_attn_config(draft)[1], NemotronShortcutLayout)
 
     def test_index_keys_follow_the_indexer_projection(self):
