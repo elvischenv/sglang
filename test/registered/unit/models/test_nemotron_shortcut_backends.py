@@ -271,6 +271,82 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         # Every row once, in order, so a launch's groups are contiguous rows.
         self.assertEqual(covered, list(range(12)))
 
+    def test_fused_select_tiles_cover_rows_and_sample_before_row_ends(self):
+        # A fresh prefill over two tiles, a single row, exactly one tile, and a
+        # row past whole sample runs; a tiny panel budget splits the tiles.
+        seq_lens, extend_lens = [129, 70000, 5128, 300], [129, 1, 128, 3]
+        with patch(f"{_MODULE}._SELECT_PANEL_BYTES", 1):
+            layout = sdsa_backend._select_layout(
+                seq_lens=seq_lens, extend_lens=extend_lens, top_k=2048
+            )
+        tile, run, samples = 128, 128, 3  # rows per tile, keys per sample run
+        rows = [
+            (r, s - n + 1 + i)
+            for r, (s, n) in enumerate(zip(seq_lens, extend_lens))
+            for i in range(n)
+        ]
+        # Every row once, in token order, in a tile of its own request, seeing
+        # its causal keys; the padding rows see none.
+        self.assertEqual(len(layout.token_rows), len(rows))
+        self.assertTrue((layout.token_rows[1:] > layout.token_rows[:-1]).all())
+        for tiled, (request, keys) in zip(layout.token_rows.tolist(), rows):
+            self.assertEqual(layout.tile_requests[tiled // tile], request)
+            self.assertEqual(layout.row_ends[tiled], keys)
+        padding = set(range(len(layout.row_ends))) - set(layout.token_rows.tolist())
+        self.assertTrue((layout.row_ends[sorted(padding)] == 0).all())
+        self.assertEqual(len(layout.tile_requests), 2 + 1 + 1 + 1)
+        # A row samples the whole runs before its end, within its request's
+        # samples, and its 8-row group scores the longest of them.
+        ends = layout.row_ends
+        sample_ends = layout.sample_row_ends
+        self.assertTrue((sample_ends // samples * run <= ends).all())
+        self.assertTrue((ends < (sample_ends // samples + 1) * run).all())
+        requests = layout.tile_requests.repeat(tile)
+        self.assertTrue((sample_ends <= layout.sample_ends[requests]).all())
+        self.assertTrue((layout.sample_ends <= layout.sample_capacity).all())
+        self.assertEqual(layout.sample_capacity % tile, 0)
+        self.assertEqual(
+            layout.group_sample_ends.tolist(),
+            sample_ends.reshape(-1, 8).max(1).tolist(),
+        )
+        self.assertEqual(layout.max_context, 70000)
+        # Panels run every tile once, in order; here one tile each.
+        self.assertEqual(layout.panels, tuple((t, t + 1) for t in range(5)))
+
+    def test_sampled_select_only_for_large_extends(self):
+        """The fused selector's fixed cost is repaid only from 2e7 (extend row,
+        context key) pairs in the whole batch (measured on GB300); smaller
+        extends keep the dense selector."""
+        backend = self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2))
+        backend.extend_select_enabled = True
+        backend.index_head_dim = backend.sample_generator = None
+        cases = [
+            ([32064], [64], False),  # 32k context x 64 new rows
+            ([150000] * 16, [8] * 16, False),  # short tails of 16 requests
+            ([19999], [1000], False),
+            ([20000], [1000], True),
+            ([10000, 10000], [1000, 1000], True),  # only the batch reaches it
+            ([182400], [2400], True),
+        ]
+        for seq_lens, extend_lens, sampled in cases:
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(
+                    is_extend=lambda: True, is_target_verify=lambda: False
+                ),
+                seq_lens=torch.tensor(seq_lens),
+                seq_lens_cpu=torch.tensor(seq_lens),
+                extend_seq_lens_cpu=extend_lens,
+            )
+            with (
+                self.subTest(seq_lens=seq_lens, extend_lens=extend_lens),
+                patch.object(TRTLLMHAAttnBackend, "init_forward_metadata"),
+                patch.object(sdsa_backend.SdsaAttnBackend, "_extend_rows"),
+                patch.object(sdsa_backend.SdsaAttnBackend, "_union_plan"),
+                patch(f"{_MODULE}._SelectPlan.build", return_value="plan"),
+            ):
+                backend.init_forward_metadata(batch)
+                self.assertEqual(backend.extend_select, "plan" if sampled else None)
+
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
