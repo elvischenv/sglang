@@ -454,6 +454,9 @@ class TestDpMoeReduceScatter(CustomTestCase):
             boundary_reduction="rsv",
         )
         moe._routed_latent = lambda x: moe.experts(moe.fc1_latent_proj(x)[0], None)
+        moe._dp_routed_rows = lambda x, fb: NemotronShortcutMoE._dp_routed_rows(
+            moe, x, fb
+        )
         return moe
 
     def _run(self, rows):

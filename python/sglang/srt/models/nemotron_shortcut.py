@@ -97,6 +97,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut_residual import (
     FUSED_NUM_STREAMS,
@@ -113,6 +114,7 @@ from sglang.srt.models.pixtral import PixtralHFVisionModel
 from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
+    get_stream,
     should_skip_vision_tower,
 )
 
@@ -937,18 +939,48 @@ class NemotronShortcutMoE(nn.Module):
         # rank's tokens are gathered around them (only the routed input when
         # dp_reduce_scatter is set).
         self.gather_tokens = get_parallel().attn_dp_size > 1
+        # The routed branch can run beside the mixer on this stream
+        # (start_routed). Under the reduce-scatter return its gather, experts
+        # and reduce-scatter go there; it then carries the TP group's only
+        # collectives, since attention TP is 1. Without attention DP only the
+        # experts go there: they issue no collectives, and the latent all-reduce
+        # stays on the main stream, ordered after the mixer's.
+        overlap_dp = self.dp_reduce_scatter and get_parallel().attn_tp_size == 1
+        overlap_tp = not self.gather_tokens and get_moe_a2a_backend().is_none()
+        self.alt_stream = (
+            get_stream("alt")
+            if (overlap_dp or overlap_tp) and torch.cuda.is_available()
+            else None
+        )
+
+    def start_routed(
+        self, routed_input: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Launch the routed branch on the alt stream while a captured graph's
+        mixer runs; forward joins it. Under attention DP that is the gather,
+        experts and reduce-scatter (this rank's latent rows), else the experts
+        (this rank's partial latent). None when the branch runs inline in forward."""
+        if self.alt_stream is None or not get_is_capture_mode():
+            return None
+        self.alt_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.alt_stream):
+            if self.gather_tokens:
+                return self._dp_routed_rows(routed_input, forward_batch)
+            return self._routed_latent(routed_input)
 
     def forward(
         self,
         routed_input: torch.Tensor,
         shared_input: torch.Tensor,
         forward_batch: ForwardBatch,
+        routed_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``routed_rows`` is start_routed's result for this block."""
         if not self.gather_tokens:
-            return self._forward(routed_input, shared_input)
+            return self._forward(routed_input, shared_input, routed_rows)
         if self.dp_reduce_scatter:
             return self._forward_dp_reduce_scatter(
-                routed_input, shared_input, forward_batch
+                routed_input, shared_input, forward_batch, routed_rows
             )
         same_input = shared_input is routed_input
         routed_input = _gather_dp_tokens(routed_input, forward_batch)
@@ -967,19 +999,33 @@ class NemotronShortcutMoE(nn.Module):
         routed_input: torch.Tensor,
         shared_input: torch.Tensor,
         forward_batch: ForwardBatch,
+        routed_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """One gather (routed input) and one reduce-scatter (latent) per block."""
         rows = routed_input.shape[0]
+        started = routed_rows is not None
+        if not started:
+            routed_rows = self._dp_routed_rows(routed_input, forward_batch)
+        # The shared expert runs while a started routed branch finishes.
+        shared = self.shared_experts(shared_input) if rows else None
+        if started:
+            torch.cuda.current_stream().wait_stream(self.alt_stream)
+        if rows == 0:  # idle DP rank: joined the collectives, nothing to compute
+            return routed_input.new_empty((0, routed_input.shape[-1]))
+        out, _ = self.fc2_latent_proj(self.fc2_norm(routed_rows[:rows]))
+        return out + shared
+
+    def _dp_routed_rows(
+        self, routed_input: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """This rank's rows of the routed latent, summed over the TP group."""
         global_input = _gather_dp_tokens(routed_input, forward_batch)
         partial = self._routed_latent(global_input)
         local = get_local_dp_buffer(
             get_parallel().tp_group, hidden_size=partial.shape[-1]
         )
         _return_dp_latent(local, partial, forward_batch, self.boundary_reduction)
-        if rows == 0:  # idle DP rank: joined the collectives, nothing to compute
-            return routed_input.new_empty((0, routed_input.shape[-1]))
-        out, _ = self.fc2_latent_proj(self.fc2_norm(local[:rows]))
-        return out + self.shared_experts(shared_input)
+        return local
 
     def _routed_latent(self, routed_input: torch.Tensor) -> torch.Tensor:
         """This rank's partial latent sum over its experts, before the TP reduce."""
@@ -992,13 +1038,22 @@ class NemotronShortcutMoE(nn.Module):
         return self.experts(latent, topk_output)
 
     def _forward(
-        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        routed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        routed = self._routed_latent(routed_input)
+        started = routed is not None
+        if not started:
+            routed = self._routed_latent(routed_input)
+        # The shared expert runs while started experts finish.
+        shared = self.shared_experts(shared_input)
+        if started:
+            torch.cuda.current_stream().wait_stream(self.alt_stream)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
-        return out + self.shared_experts(shared_input)
+        return out + shared
 
 
 def _return_dp_latent(
@@ -1145,6 +1200,7 @@ class ShortcutMoELayer(nn.Module):
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
+        routed_rows = self.moe.start_routed(routed_input, forward_batch)
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
         mixer = self.mixer if self.uses_gdp else self.self_attn
         # An idle attention-DP rank has no tokens, but joins the MoE gather.
@@ -1155,7 +1211,7 @@ class ShortcutMoELayer(nn.Module):
         shared_input = self.pre_moe_layernorm(
             self.moe_residual_connection.read(streams)
         )
-        update = self.moe(routed_input, shared_input, forward_batch)
+        update = self.moe(routed_input, shared_input, forward_batch, routed_rows)
         return self.moe_residual_connection.write(streams, update)
 
     def fused_reads(self) -> tuple[WideResidualRead, ...]:
@@ -1181,6 +1237,7 @@ class ShortcutMoELayer(nn.Module):
         whose streams are not stored, then both writes again from the block
         input with the next block's reads."""
         routed_input, mixer_input = inputs
+        routed_rows = self.moe.start_routed(routed_input, forward_batch)
         num_streams = self.mixer_residual_connection.num_streams
         writes = ()
         if not forward_batch.forward_mode.is_idle():
@@ -1194,7 +1251,7 @@ class ShortcutMoELayer(nn.Module):
             reads=(self.moe_residual_connection.fused_read(self.pre_moe_layernorm),),
             store=False,
         )
-        update = self.moe(routed_input, shared_input, forward_batch)
+        update = self.moe(routed_input, shared_input, forward_batch, routed_rows)
         return wide_residual_boundary(
             streams,
             num_streams=num_streams,
