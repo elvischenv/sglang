@@ -504,6 +504,7 @@ class TestDecayClamp(CustomTestCase):
             dt_bias=torch.tensor([-3.0, 0.5, 0.0, 1.0]),
             _a_upper_cached=None,
         )
+        mixer._a_upper = lambda: NemotronShortcutGDPMixer._a_upper(mixer)
         a = torch.linspace(-30, 30, 241).repeat(4, 1).T.contiguous()
 
         def log_decay(x):
