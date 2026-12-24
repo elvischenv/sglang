@@ -242,6 +242,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     # Retune caches created before FlashInfer's default tactic joined the race.
     model_key_parts.append("candidate_selection=v2_default")
     model_key_parts.append("dummy_tokens=varied")
+    # Retune caches that may hold swap-AB tactics with idle FC1 gather warps.
+    model_key_parts.append("swap_ab_tactics=no_idle_gather_warps")
     # A different skip policy must not reuse previously tuned tactics.
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
@@ -336,6 +338,7 @@ def flashinfer_managed_autotune_cache_root() -> Path:
             str(get_parallel().moe_ep_size),
             "candidate_selection=v2_default",
             "dummy_tokens=varied",
+            "swap_ab_tactics=no_idle_gather_warps",
             "skip_ops=" + ",".join(sorted(skip_ops)),
         ]
     )

@@ -70,6 +70,53 @@ def _use_cutedsl_moe_swap_ab(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) in ((10, 0), (10, 3))
 
 
+# Producer warps of the swap-AB FC1 gather; each takes Gather4 row-group tasks.
+_SWAP_AB_GATHER_WARPS = 4
+_SWAP_AB_GATHER_ROWS_PER_TASK = 4
+
+
+def swap_ab_tactic_has_idle_gather_warps(tactic: tuple) -> bool:
+    """Whether a swap-AB tactic leaves an FC1 gather warp without any task.
+
+    Tasks are (routing rows per CTA / 4) x (FC1 k-steps / 4); with fewer tasks than
+    gather warps, an idle warp of a 2-CTA cluster can deadlock the grouped GEMM.
+    The tactic is (route_tile, gemm1, gemm2, k_steps[, use_dynamic]); the fields
+    are read by position, so the 4- and the 5-field forms both work.
+    """
+    route_tile, gemm1, k_steps = tactic[0], tactic[1], tactic[3]
+    cta_group = gemm1[1][0]
+    row_groups = route_tile // cta_group // _SWAP_AB_GATHER_ROWS_PER_TASK
+    return row_groups * (k_steps[0] // 4) < _SWAP_AB_GATHER_WARPS
+
+
+@lru_cache(maxsize=None)
+def exclude_idle_gather_warp_swap_ab_tactics() -> None:
+    """Drop swap-AB tactics with idle FC1 gather warps from FlashInfer's autotuner.
+
+    Workaround for a FlashInfer deadlock (0.7.6.post1 through 0.7.8): a delayed
+    idle gather warp in the second CTA of a 2-CTA cluster spins forever on an
+    operand barrier, hanging every DP rank at its next collective. Drop once
+    FlashInfer's swap-AB kernel gives every gather warp work or skips the wait
+    for idle warps. The candidates come from FlashInfer's fixed tactic list, whose
+    FC1 depths are 4 or 8 (never None, the automatic depth).
+    """
+    from flashinfer.fused_moe.cute_dsl.blackwell import moe_swap_ab_tuner
+
+    get_valid_tactics = moe_swap_ab_tuner.get_valid_swap_ab_tactics
+
+    def get_valid_tactics_without_idle_gather_warps(runner, inputs):
+        return [
+            tactic
+            for tactic in get_valid_tactics(runner, inputs)
+            if not swap_ab_tactic_has_idle_gather_warps(tactic)
+        ]
+
+    # The tuner imports this name at call time, so rebinding it applies everywhere.
+    moe_swap_ab_tuner.get_valid_swap_ab_tactics = (
+        get_valid_tactics_without_idle_gather_warps
+    )
+
+
 def cutedsl_quant_scale_to_scalar(
     quant_scale: torch.Tensor,
     *,
@@ -381,6 +428,9 @@ def ensure_cutedsl_wrapper(
             situ_beta=layer.moe_runner_config.gemm1_alpha,
             situ_linear_beta=layer.moe_runner_config.gemm1_clamp_limit,
         )
+    swap_ab = use_cutedsl_moe_swap_ab(layer.w13_weight.device)
+    if swap_ab:
+        exclude_idle_gather_warp_swap_ab_tactics()
     with torch.inference_mode(False):
         layer._cutedsl_wrapper = CuteDslMoEWrapper(
             num_experts=layer.num_experts,
@@ -398,7 +448,7 @@ def ensure_cutedsl_wrapper(
                 layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
-            swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
+            swap_ab=swap_ab,
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
