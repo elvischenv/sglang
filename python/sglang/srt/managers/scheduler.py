@@ -1799,6 +1799,9 @@ class Scheduler(
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if batch is None:
+            # Under DP attention a batch is None on every rank at once, only when no
+            # rank decodes; deferring further would idle the GPU between chunks.
+            self._prefill_decode_interval_remaining = 0
             return
         prefill_delayer = getattr(self, "prefill_delayer", None)
         if prefill_delayer is not None and prefill_delayer.coalesce:

@@ -89,6 +89,17 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
         self.assertTrue(scheduler._should_defer_prefill(running))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
 
+    def test_dp_round_with_no_batch_on_any_rank_ends_interval(self):
+        # A synced round that runs nothing anywhere means no rank decodes;
+        # deferring further would idle every GPU between prefill chunks.
+        scheduler = _make_scheduler(interval=16, min_bs=0, require_mlp_sync=True)
+        _arm(scheduler)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(0)))
+
+        scheduler._arm_prefill_decode_interval(None)
+
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
+
 
 class _CpuGroup:
     """A CPU group of DP ranks, one thread per rank. A collective completes
