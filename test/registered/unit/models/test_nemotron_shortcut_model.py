@@ -16,12 +16,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.arg_groups.boundary_reduction import (  # noqa: E402
+    model_boundary_reduction,
+)
 from sglang.srt.configs import all_configs  # noqa: E402,F401  registers the layout
 from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
     get_linear_attn_config,
     get_linear_attn_spec,
 )
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
+    MTP_ARCH,
     NemotronShortcutLayout,
     gdp_conv_dim,
     resolve_sdsa_indexer_dtype,
@@ -39,10 +43,12 @@ from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutForConditionalGeneration,
     NemotronShortcutGDPMixer,
+    NemotronShortcutMoE,
     NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
     _load_kv_cache_scale,
+    _return_dp_latent,
     gdp_in_proj_blocks,
     shard_gdp_rows,
 )
@@ -385,6 +391,108 @@ class TestWideResidualFinalize(CustomTestCase):
         torch.testing.assert_close(read.factors, one.sigmoid())
         torch.testing.assert_close(write.gain, 2 * one.sigmoid())
         torch.testing.assert_close(write.retention, 1 - 0.5 * (-one).sigmoid())
+
+
+class TestBoundaryReductionDefault(CustomTestCase):
+    def test_auto_keeps_the_all_reduce_path(self):
+        for arch in ("Nemotron4ForConditionalGeneration", MTP_ARCH):
+            with self.subTest(arch=arch):
+                config = SimpleNamespace(architectures=[arch])
+                self.assertEqual(model_boundary_reduction(config), "ar")
+
+
+class TestReturnDpLatent(CustomTestCase):
+    """The combine is the reduce-scatter that --boundary-reduction selects for
+    the batch (4 simulated attention-DP ranks, one attention rank each)."""
+
+    def _run(self, mode, fn_name):
+        calls = []
+        parallel = _parallel(
+            attn_tp_size=1,
+            attn_dp_size=4,
+            tp_group=SimpleNamespace(all_reduce=lambda t: calls.append("ar") or t),
+        )
+        chosen = (
+            None
+            if fn_name is None
+            else lambda local, partial, fb: calls.append(fn_name)
+        )
+        with (
+            patch(f"{_MODEL}.get_parallel", return_value=parallel),
+            patch(f"{_MODEL}.select_moe_dp_return", lambda fb, mode: chosen),
+            patch(f"{_MODEL}.dp_scatter", lambda **kw: calls.append("scatter")),
+        ):
+            _return_dp_latent(torch.zeros(0, 8), torch.zeros(0, 8), None, mode)
+        return calls
+
+    def test_selected_collective_runs_and_none_falls_back(self):
+        self.assertEqual(self._run("rsv", "rsv"), ["rsv"])
+        self.assertEqual(self._run("rs", "rs"), ["rs"])
+        self.assertEqual(self._run("rs", None), ["ar", "scatter"])
+
+
+class TestDpMoeReduceScatter(CustomTestCase):
+    """One simulated rank: gather + reduce-scatter matches the plain path.
+    Routing is not under test, so the routed latent skips the router."""
+
+    HIDDEN, LATENT = 16, 8
+
+    def _moe(self):
+        def linear(rows, cols, seed):
+            weight = torch.randn(
+                rows, cols, generator=torch.Generator().manual_seed(seed)
+            )
+            return lambda x: (x @ weight.t(), None)
+
+        moe = SimpleNamespace(
+            fc1_latent_proj=linear(self.LATENT, self.HIDDEN, 1),
+            experts=lambda latent, topk: latent * 2.0,
+            fc2_norm=torch.nn.LayerNorm(self.LATENT, elementwise_affine=False),
+            fc2_latent_proj=linear(self.HIDDEN, self.LATENT, 2),
+            shared_experts=lambda x: x * 0.5,
+            reduce_routed=False,
+            boundary_reduction="rsv",
+        )
+        moe._routed_latent = lambda x: moe.experts(moe.fc1_latent_proj(x)[0], None)
+        return moe
+
+    def _run(self, rows):
+        moe = self._moe()
+        x = torch.randn(rows, self.HIDDEN)
+
+        calls = []
+
+        def gather(t, fb):
+            calls.append("gather")
+            return t
+
+        def reduce_scatter(local, partial, forward_batch, boundary_reduction):
+            calls.append("reduce_scatter")
+            local[: partial.shape[0]].copy_(partial)
+
+        with (
+            patch(f"{_MODEL}._gather_dp_tokens", gather),
+            patch(
+                f"{_MODEL}.get_local_dp_buffer",
+                lambda g, hidden_size=None: torch.zeros(8, hidden_size),
+            ),
+            patch(f"{_MODEL}._return_dp_latent", reduce_scatter),
+            patch(f"{_MODEL}.get_parallel", return_value=_parallel(tp_group=None)),
+        ):
+            got = NemotronShortcutMoE._forward_dp_reduce_scatter(moe, x, x, None)
+        want = NemotronShortcutMoE._forward(moe, x, x) if rows else None
+        return got, want, calls
+
+    def test_matches_plain_path(self):
+        torch.manual_seed(0)
+        got, want, _ = self._run(5)
+        torch.testing.assert_close(got, want)
+
+    def test_idle_rank_returns_empty(self):
+        got, _, calls = self._run(0)
+        self.assertEqual(tuple(got.shape), (0, self.HIDDEN))
+        # an idle rank still joins both collectives, or the other DP ranks hang
+        self.assertEqual(calls, ["gather", "reduce_scatter"])
 
 
 class TestDecayClamp(CustomTestCase):
